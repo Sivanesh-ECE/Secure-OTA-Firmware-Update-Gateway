@@ -1,0 +1,16 @@
+#ifndef BLE_OTA_CLIENT_H
+#define BLE_OTA_CLIENT_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "manifest_verify.h"
+#include "ota_protocol.h"
+
+int ble_ota_client_init(void);
+int ble_ota_client_scan_and_connect(uint32_t timeout_ms);
+int ble_ota_client_transfer_image(const parsed_manifest_t *manifest, const uint8_t *image_buf, size_t image_size);
+void ble_ota_client_disconnect(void);
+bool ble_ota_client_is_connected(void);
+
+#endif /* BLE_OTA_CLIENT_H */

@@ -1,0 +1,132 @@
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "wifi_manager.h"
+#include "manifest_verify.h"
+#include "firmware_client.h"
+#include "ble_ota_client.h"
+
+typedef enum {
+    STATE_IDLE,
+    STATE_CONNECTING_WIFI,
+    STATE_FETCHING_MANIFEST,
+    STATE_VERIFYING_MANIFEST,
+    STATE_DOWNLOADING_FIRMWARE,
+    STATE_DISCOVERING_ESP32,
+    STATE_TRANSFERRING_FIRMWARE,
+    STATE_UPDATE_COMPLETE,
+    STATE_FAILED
+} gateway_state_t;
+
+/* Global RAM Buffer for Firmware Image (1MB capacity in SiWx917 RAM) */
+#define FIRMWARE_RAM_BUF_SIZE (64 * 1024)
+static uint8_t g_firmware_buf[FIRMWARE_RAM_BUF_SIZE];
+
+static parsed_manifest_t g_manifest;
+static gateway_state_t g_state = STATE_IDLE;
+static uint32_t s_gateway_known_min_version = 1;
+
+void gateway_set_state(gateway_state_t new_state)
+{
+    g_state = new_state;
+    switch (g_state) {
+    case STATE_IDLE:                 printk("\n[GATEWAY STATE] -> IDLE\n"); break;
+    case STATE_CONNECTING_WIFI:      printk("\n[GATEWAY STATE] -> CONNECTING_WIFI\n"); break;
+    case STATE_FETCHING_MANIFEST:     printk("\n[GATEWAY STATE] -> FETCHING_MANIFEST\n"); break;
+    case STATE_VERIFYING_MANIFEST:    printk("\n[GATEWAY STATE] -> VERIFYING_MANIFEST\n"); break;
+    case STATE_DOWNLOADING_FIRMWARE:  printk("\n[GATEWAY STATE] -> DOWNLOADING_FIRMWARE\n"); break;
+    case STATE_DISCOVERING_ESP32:     printk("\n[GATEWAY STATE] -> DISCOVERING_ESP32\n"); break;
+    case STATE_TRANSFERRING_FIRMWARE: printk("\n[GATEWAY STATE] -> TRANSFERRING_FIRMWARE\n"); break;
+    case STATE_UPDATE_COMPLETE:      printk("\n[GATEWAY STATE] -> UPDATE_COMPLETE [SUCCESS]\n"); break;
+    case STATE_FAILED:               printk("\n[GATEWAY STATE] -> FAILED [ERROR]\n"); break;
+    }
+}
+
+int main(void)
+{
+    printk("\n");
+    printk("=====================================================\n");
+    printk(" Secure OTA Firmware Update Gateway\n");
+    printk(" Platform: Silicon Labs SiWx917 (BRD2605A / SiWG917)\n");
+    printk(" RTOS: Zephyr RTOS v4.4.1 (Silabs Manifest v2026.6.0)\n");
+    printk(" Target Device: ESP32 DevKit V1\n");
+    printk(" Security: ECDSA P-256 Manifest Auth & Anti-Rollback\n");
+    printk("=====================================================\n\n");
+
+    wifi_manager_init();
+    ble_ota_client_init();
+
+    gateway_set_state(STATE_CONNECTING_WIFI);
+
+    /* 1. Connect to Wi-Fi Access Point */
+    if (wifi_manager_connect(CONFIG_OTA_WIFI_SSID, CONFIG_OTA_WIFI_PASSWORD) != 0) {
+        printk("[Error] Wi-Fi connection failed!\n");
+        gateway_set_state(STATE_FAILED);
+        return -1;
+    }
+
+    /* 2. Fetch Manifest from Laptop Server */
+    gateway_set_state(STATE_FETCHING_MANIFEST);
+    if (firmware_client_fetch_manifest(DEFAULT_SERVER_IP, DEFAULT_SERVER_PORT, &g_manifest) != 0) {
+        printk("[Error] Failed to fetch manifest from laptop server (%s:%d)!\n", DEFAULT_SERVER_IP, DEFAULT_SERVER_PORT);
+        gateway_set_state(STATE_FAILED);
+        return -1;
+    }
+
+    /* 3. Authenticate Manifest Signature & Version Policy */
+    gateway_set_state(STATE_VERIFYING_MANIFEST);
+    if (manifest_verify_version_and_target(&g_manifest, s_gateway_known_min_version) != 0) {
+        printk("[Error] Manifest version/target policy check failed!\n");
+        gateway_set_state(STATE_FAILED);
+        return -1;
+    }
+
+    if (manifest_verify_signature(&g_manifest) != 0) {
+        printk("[Error] Manifest ECDSA P-256 digital signature verification failed!\n");
+        gateway_set_state(STATE_FAILED);
+        return -1;
+    }
+    printk("[Security] Manifest authenticated successfully!\n");
+
+    /* 4. Download Firmware Binary and Verify SHA-256 Integrity */
+    gateway_set_state(STATE_DOWNLOADING_FIRMWARE);
+    if (firmware_client_download_image(DEFAULT_SERVER_IP, DEFAULT_SERVER_PORT, &g_manifest, g_firmware_buf, sizeof(g_firmware_buf)) != 0) {
+        printk("[Error] Firmware download or SHA-256 verification failed!\n");
+        gateway_set_state(STATE_FAILED);
+        return -1;
+    }
+    printk("[Security] Firmware image downloaded and SHA-256 verified!\n");
+
+    /* 5. Scan and Connect to ESP32 Target over BLE */
+    gateway_set_state(STATE_DISCOVERING_ESP32);
+    if (ble_ota_client_scan_and_connect(15000) != 0) {
+        printk("[Error] Failed to scan/connect to ESP32 BLE target!\n");
+        gateway_set_state(STATE_FAILED);
+        return -1;
+    }
+
+    /* 6. Transfer Image over BLE to ESP32 Target */
+    gateway_set_state(STATE_TRANSFERRING_FIRMWARE);
+    if (ble_ota_client_transfer_image(&g_manifest, g_firmware_buf, g_manifest.size) != 0) {
+        printk("[Error] BLE OTA Transfer failed!\n");
+        ble_ota_client_disconnect();
+        gateway_set_state(STATE_FAILED);
+        return -1;
+    }
+
+    ble_ota_client_disconnect();
+    gateway_set_state(STATE_UPDATE_COMPLETE);
+
+    printk("\n=====================================================\n");
+    printk(" Secure OTA Gateway Flow Execution COMPLETE!\n");
+    printk(" Firmware Version %u deployed successfully to ESP32.\n", g_manifest.version);
+    printk("=====================================================\n\n");
+
+    while (1) {
+        k_sleep(K_SECONDS(10));
+    }
+
+    return 0;
+}

@@ -1,0 +1,12 @@
+{
+    "server": {
+        "host": "0.0.0.0",
+        "port": 8080
+    },
+    "firmware": {
+        "target": "ESP32_DEVKIT_V1",
+        "binary_name": "esp32_app.bin",
+        "version": 2,
+        "version_str": "2.0.0"
+    }
+}

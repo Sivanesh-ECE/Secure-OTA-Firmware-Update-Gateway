@@ -1,0 +1,342 @@
+#include "ble_ota_client.h"
+#include <stdio.h>
+#include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/bluetooth/gatt.h>
+
+static struct bt_conn *default_conn = NULL;
+static bt_addr_le_t target_addr;
+static bool target_found = false;
+
+static uint16_t control_handle = 0;
+static uint16_t data_handle = 0;
+static uint16_t status_handle = 0;
+static uint16_t status_ccc_handle = 0;
+
+static struct bt_gatt_subscribe_params subscribe_params;
+
+static K_SEM_DEFINE(sem_connected, 0, 1);
+static K_SEM_DEFINE(sem_disconnected, 0, 1);
+static K_SEM_DEFINE(sem_discovered, 0, 1);
+static K_SEM_DEFINE(sem_status_received, 0, 1);
+
+static ota_status_resp_t s_last_status_resp = {0};
+
+bool ble_ota_client_is_connected(void)
+{
+    return default_conn != NULL;
+}
+
+static uint8_t status_notify_cb(struct bt_conn *conn,
+                                struct bt_gatt_subscribe_params *params,
+                                const void *data, uint16_t length)
+{
+    if (!data || length < sizeof(ota_status_resp_t)) {
+        return BT_GATT_ITER_CONTINUE;
+    }
+
+    memcpy(&s_last_status_resp, data, sizeof(ota_status_resp_t));
+    printk("[BLE Client] Status Notification: Status=0x%02x, Received=%u, NextSeq=%u\n",
+           s_last_status_resp.status,
+           (unsigned int)s_last_status_resp.received_bytes,
+           (unsigned int)s_last_status_resp.next_expected_seq);
+
+    k_sem_give(&sem_status_received);
+    return BT_GATT_ITER_CONTINUE;
+}
+
+static void connected_cb(struct bt_conn *conn, uint8_t err)
+{
+    char addr[BT_ADDR_LE_STR_LEN];
+    bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+
+    if (err) {
+        printk("[BLE Client] Failed to connect to %s (err %u)\n", addr, err);
+        bt_conn_unref(default_conn);
+        default_conn = NULL;
+        return;
+    }
+
+    printk("[BLE Client] Connected to target %s!\n", addr);
+    default_conn = bt_conn_ref(conn);
+    k_sem_give(&sem_connected);
+}
+
+static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
+{
+    printk("[BLE Client] Disconnected (reason 0x%02x)\n", reason);
+
+    if (default_conn) {
+        bt_conn_unref(default_conn);
+        default_conn = NULL;
+    }
+    k_sem_give(&sem_disconnected);
+}
+
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+    .connected = connected_cb,
+    .disconnected = disconnected_cb,
+};
+
+static bool parse_adv_name(struct net_buf_simple *ad, char *name_buf, size_t buf_len)
+{
+    while (ad->len > 1) {
+        uint8_t len = net_buf_simple_pull_u8(ad);
+        uint8_t type = net_buf_simple_pull_u8(ad);
+
+        if (len > ad->len + 1) break;
+
+        if (type == BT_DATA_NAME_COMPLETE || type == BT_DATA_NAME_SHORTENED) {
+            size_t copy_len = (len - 1 < buf_len - 1) ? len - 1 : buf_len - 1;
+            memcpy(name_buf, ad->data, copy_len);
+            name_buf[copy_len] = '\0';
+            return true;
+        }
+        net_buf_simple_pull(ad, len - 1);
+    }
+    return false;
+}
+
+static void device_found(const bt_addr_le_t *addr, int8_t rssi, uint8_t type, struct net_buf_simple *ad)
+{
+    char name[32] = {0};
+    struct net_buf_simple ad_copy = *ad;
+
+    if (parse_adv_name(&ad_copy, name, sizeof(name))) {
+        if (strcmp(name, "SecureOTA_ESP32") == 0) {
+            char addr_str[BT_ADDR_LE_STR_LEN];
+            bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
+            printk("[BLE Scan] Target device found! Name: %s, Address: %s, RSSI: %d\n", name, addr_str, rssi);
+
+            bt_le_scan_stop();
+            target_addr = *addr;
+            target_found = true;
+        }
+    }
+}
+
+static uint8_t discover_func(struct bt_conn *conn, const struct bt_gatt_attr *attr, struct bt_gatt_discover_params *params)
+{
+    if (!attr) {
+        printk("[BLE Client] Service/Characteristic Discovery complete\n");
+        (void)memset(params, 0, sizeof(*params));
+        k_sem_give(&sem_discovered);
+        return BT_GATT_ITER_STOP;
+    }
+
+    if (params->type == BT_GATT_DISCOVER_CHARACTERISTIC) {
+        const struct bt_gatt_chrc *chrc = (const struct bt_gatt_chrc *)attr->user_data;
+        if (bt_uuid_cmp(chrc->uuid, BT_UUID_DECLARE_16(OTA_CONTROL_UUID_16)) == 0) {
+            control_handle = chrc->value_handle;
+            printk("[BLE Client] Discovered OTA Control Handle: 0x%04x\n", control_handle);
+        } else if (bt_uuid_cmp(chrc->uuid, BT_UUID_DECLARE_16(OTA_DATA_UUID_16)) == 0) {
+            data_handle = chrc->value_handle;
+            printk("[BLE Client] Discovered OTA Data Handle: 0x%04x\n", data_handle);
+        } else if (bt_uuid_cmp(chrc->uuid, BT_UUID_DECLARE_16(OTA_STATUS_UUID_16)) == 0) {
+            status_handle = chrc->value_handle;
+            status_ccc_handle = chrc->value_handle + 1;
+            printk("[BLE Client] Discovered OTA Status Handle: 0x%04x (CCC: 0x%04x)\n", status_handle, status_ccc_handle);
+        }
+    }
+    return BT_GATT_ITER_CONTINUE;
+}
+
+static struct bt_gatt_discover_params discover_params;
+
+int ble_ota_client_init(void)
+{
+    int err = bt_enable(NULL);
+    if (err) {
+        printk("[BLE Client] Bluetooth init failed (err %d)\n", err);
+        return err;
+    }
+    printk("[BLE Client] Bluetooth initialized successfully.\n");
+    return 0;
+}
+
+int ble_ota_client_scan_and_connect(uint32_t timeout_ms)
+{
+    target_found = false;
+    control_handle = 0;
+    data_handle = 0;
+    status_handle = 0;
+
+    struct bt_le_scan_param scan_param = {
+        .type       = BT_LE_SCAN_TYPE_ACTIVE,
+        .options    = BT_LE_SCAN_OPT_NONE,
+        .interval   = BT_GAP_SCAN_FAST_INTERVAL,
+        .window     = BT_GAP_SCAN_FAST_WINDOW,
+    };
+
+    printk("[BLE Client] Starting scan for ESP32 target 'SecureOTA_ESP32'...\n");
+    int err = bt_le_scan_start(&scan_param, device_found);
+    if (err) {
+        printk("[BLE Client] Scan start failed (err %d)\n", err);
+        return err;
+    }
+
+    uint32_t elapsed = 0;
+    while (!target_found && elapsed < timeout_ms) {
+        k_sleep(K_MSEC(100));
+        elapsed += 100;
+    }
+
+    if (!target_found) {
+        printk("[BLE Client] Target device scan timeout!\n");
+        bt_le_scan_stop();
+        return -1;
+    }
+
+    printk("[BLE Client] Connecting to ESP32 Target...\n");
+    err = bt_conn_le_create(&target_addr, BT_CONN_LE_CREATE_CONN, BT_LE_CONN_PARAM_DEFAULT, &default_conn);
+    if (err) {
+        printk("[BLE Client] Connection creation failed (err %d)\n", err);
+        return err;
+    }
+
+    if (k_sem_take(&sem_connected, K_MSEC(10000)) != 0) {
+        printk("[BLE Client] Connection timeout!\n");
+        return -2;
+    }
+
+    /* Discover characteristics */
+    discover_params.uuid = NULL;
+    discover_params.func = discover_func;
+    discover_params.start_handle = BT_ATT_FIRST_ATTRIBUTE_HANDLE;
+    discover_params.end_handle = BT_ATT_LAST_ATTRIBUTE_HANDLE;
+    discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+
+    err = bt_gatt_discover(default_conn, &discover_params);
+    if (err) {
+        printk("[BLE Client] Discovery failed (err %d)\n", err);
+        return err;
+    }
+
+    k_sem_take(&sem_discovered, K_FOREVER);
+
+    if (control_handle == 0 || data_handle == 0 || status_handle == 0) {
+        printk("[BLE Client] Failed to discover all required OTA GATT handles!\n");
+        return -3;
+    }
+
+    /* Subscribe to Status Notifications */
+    subscribe_params.notify = status_notify_cb;
+    subscribe_params.value_handle = status_handle;
+    subscribe_params.ccc_handle = status_ccc_handle;
+    subscribe_params.value = BT_GATT_CCC_NOTIFY;
+    atomic_set_bit(subscribe_params.flags, BT_GATT_SUBSCRIBE_FLAG_VOLATILE);
+
+    err = bt_gatt_subscribe(default_conn, &subscribe_params);
+    if (err) {
+        printk("[BLE Client] Failed to subscribe to status notifications: %d\n", err);
+        return err;
+    }
+
+    printk("[BLE Client] Subscribed to OTA Status notifications successfully!\n");
+    return 0;
+}
+
+void ble_ota_client_disconnect(void)
+{
+    if (default_conn) {
+        bt_conn_disconnect(default_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+    }
+}
+
+int ble_ota_client_transfer_image(const parsed_manifest_t *manifest, const uint8_t *image_buf, size_t image_size)
+{
+    if (!default_conn || control_handle == 0 || data_handle == 0) {
+        return -1;
+    }
+
+    printk("[BLE Transfer] Starting OTA Transfer (%u bytes, Version %u)...\n",
+           (unsigned int)image_size, (unsigned int)manifest->version);
+
+    /* 1. Send OTA_CMD_START_SESSION */
+    ota_cmd_start_t start_cmd = {0};
+    start_cmd.cmd = OTA_CMD_START_SESSION;
+    start_cmd.protocol_version = OTA_PROTOCOL_VERSION;
+    start_cmd.image_size = image_size;
+    start_cmd.version = manifest->version;
+    memcpy(start_cmd.sha256, manifest->sha256_bin, 32);
+    strncpy(start_cmd.target_id, manifest->target, OTA_TARGET_ID_LEN);
+
+    k_sem_reset(&sem_status_received);
+    int err = bt_gatt_write_without_response(default_conn, control_handle, &start_cmd, sizeof(start_cmd), false);
+    if (err) {
+        printk("[BLE Transfer] Send START command failed: %d\n", err);
+        return err;
+    }
+
+    if (k_sem_take(&sem_status_received, K_MSEC(5000)) != 0 || s_last_status_resp.status != OTA_STATUS_OK) {
+        printk("[BLE Transfer] START command rejected by ESP32! Status: 0x%02x\n", s_last_status_resp.status);
+        return -2;
+    }
+    printk("[BLE Transfer] Target accepted OTA START command!\n");
+
+    /* 2. Transmit Chunks */
+    uint32_t seq = 0;
+    size_t offset = 0;
+    static ota_data_chunk_t chunk_pkt;
+
+    while (offset < image_size) {
+        uint16_t payload_len = OTA_CHUNK_MAX_PAYLOAD;
+        if (image_size - offset < payload_len) {
+            payload_len = image_size - offset;
+        }
+
+        chunk_pkt.seq_num = seq;
+        chunk_pkt.data_len = payload_len;
+        memcpy(chunk_pkt.payload, image_buf + offset, payload_len);
+
+        size_t pkt_len = 6 + payload_len; // 4 seq + 2 len + payload
+        err = bt_gatt_write_without_response(default_conn, data_handle, &chunk_pkt, pkt_len, false);
+        if (err) {
+            printk("[BLE Transfer] Send chunk %u failed: %d\n", (unsigned int)seq, err);
+            return err;
+        }
+
+        offset += payload_len;
+        seq++;
+
+        /* Sleep 5ms between BLE packets to prevent ACL queue overflow */
+        k_msleep(5);
+
+        if (seq % 100 == 0 || offset == image_size) {
+            printk("[BLE Transfer] Sent Chunk %u: %u / %u bytes (%.1f%%)\n",
+                   (unsigned int)seq, (unsigned int)offset, (unsigned int)image_size,
+                   ((float)offset / image_size) * 100.0f);
+        }
+    }
+
+    /* 3. Send OTA_CMD_FINISH_SESSION */
+    ota_cmd_finish_t finish_cmd = {0};
+    finish_cmd.cmd = OTA_CMD_FINISH_SESSION;
+    finish_cmd.total_written = image_size;
+    memcpy(finish_cmd.sha256, manifest->sha256_bin, 32);
+
+    k_sem_reset(&sem_status_received);
+    printk("[BLE Transfer] Sending FINISH command...\n");
+    err = bt_gatt_write_without_response(default_conn, control_handle, &finish_cmd, sizeof(finish_cmd), false);
+    if (err) {
+        printk("[BLE Transfer] Send FINISH command failed: %d\n", err);
+        return err;
+    }
+
+    if (k_sem_take(&sem_status_received, K_MSEC(10000)) != 0 || s_last_status_resp.status != OTA_STATUS_OK) {
+        printk("[BLE Transfer] FINISH verification failed on target! Status: 0x%02x\n", s_last_status_resp.status);
+        return -3;
+    }
+
+    printk("=====================================================\n");
+    printk(" [SUCCESS] ESP32 Target accepted final image!\n");
+    printk(" Target activated boot partition and is rebooting.\n");
+    printk("=====================================================\n");
+
+    return 0;
+}

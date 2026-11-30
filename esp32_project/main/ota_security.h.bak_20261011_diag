@@ -1,0 +1,30 @@
+#ifndef OTA_SECURITY_H
+#define OTA_SECURITY_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "esp_err.h"
+#include "mbedtls/sha256.h"
+#include "ota_protocol.h"
+
+#define CURRENT_FIRMWARE_VERSION 2
+#define TARGET_DEVICE_ID         "ESP32_DEVKIT_V1"
+
+typedef struct {
+    mbedtls_sha256_context sha_ctx;
+    uint8_t expected_sha256[OTA_SHA256_LEN];
+    uint32_t expected_size;
+    uint32_t target_version;
+    bool session_authenticated;
+} ota_security_ctx_t;
+
+esp_err_t ota_security_init(void);
+uint32_t ota_security_get_min_version(void);
+esp_err_t ota_security_set_min_version(uint32_t version);
+
+esp_err_t ota_security_validate_start(ota_security_ctx_t *ctx, const ota_cmd_start_t *start_cmd);
+esp_err_t ota_security_update_hash(ota_security_ctx_t *ctx, const uint8_t *data, size_t len);
+esp_err_t ota_security_verify_final(ota_security_ctx_t *ctx, const uint8_t *received_sha256);
+
+#endif /* OTA_SECURITY_H */

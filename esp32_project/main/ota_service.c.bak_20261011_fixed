@@ -1,0 +1,489 @@
+#include "ota_service.h"
+#include <stdio.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+
+#include "esp_log.h"
+#include "esp_err.h"
+#include "esp_system.h"
+
+#include "esp_bt.h"
+#include "esp_bt_main.h"
+#include "esp_bt_device.h"
+#include "esp_gap_ble_api.h"
+#include "esp_gatts_api.h"
+#include "esp_gatt_common_api.h"
+
+#include "ota_protocol.h"
+#include "ota_security.h"
+#include "ota_storage.h"
+
+static const char *TAG = "OTA_SERVICE";
+#define DEVICE_NAME "SecureOTA_ESP32"
+
+#define OTA_APP_ID 0
+#define OTA_SERVICE_HANDLES 10
+
+typedef enum {
+    OTA_EVT_START,
+    OTA_EVT_DATA,
+    OTA_EVT_FINISH,
+    OTA_EVT_ABORT
+} ota_evt_type_t;
+
+typedef struct {
+    ota_evt_type_t type;
+    union {
+        ota_cmd_start_t start_cmd;
+        ota_cmd_finish_t finish_cmd;
+        ota_data_chunk_t data_chunk;
+        uint8_t abort_reason;
+    } body;
+} ota_queue_evt_t;
+
+static QueueHandle_t s_ota_queue = NULL;
+static ota_security_ctx_t s_security_ctx;
+static ota_storage_ctx_t s_storage_ctx;
+
+static esp_gatt_if_t s_gatts_if = ESP_GATT_IF_NONE;
+static uint16_t s_conn_id = 0;
+static bool s_is_connected = false;
+static bool s_service_started = false;
+
+static uint16_t s_service_handle = 0;
+static uint16_t s_control_handle = 0;
+static uint16_t s_data_handle = 0;
+static uint16_t s_status_handle = 0;
+
+static uint8_t s_adv_config_flags = 0;
+#define ADV_CONFIG_FLAG   (1 << 0)
+#define SCAN_CONFIG_FLAG  (1 << 1)
+
+static esp_bt_uuid_t s_service_uuid = {
+    .len = ESP_UUID_LEN_16,
+    .uuid.uuid16 = OTA_SERVICE_UUID_16
+};
+
+static esp_bt_uuid_t s_control_uuid = {
+    .len = ESP_UUID_LEN_16,
+    .uuid.uuid16 = OTA_CONTROL_UUID_16
+};
+
+static esp_bt_uuid_t s_data_uuid = {
+    .len = ESP_UUID_LEN_16,
+    .uuid.uuid16 = OTA_DATA_UUID_16
+};
+
+static esp_bt_uuid_t s_status_uuid = {
+    .len = ESP_UUID_LEN_16,
+    .uuid.uuid16 = OTA_STATUS_UUID_16
+};
+
+static esp_ble_adv_params_t s_adv_params = {
+    .adv_int_min       = 0x20,
+    .adv_int_max       = 0x40,
+    .adv_type          = ADV_TYPE_IND,
+    .own_addr_type     = BLE_ADDR_TYPE_PUBLIC,
+    .channel_map       = ADV_CHNL_ALL,
+    .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY
+};
+
+bool ota_service_is_connected(void)
+{
+    return s_is_connected;
+}
+
+static void send_status_notify(uint8_t status, uint32_t bytes, uint32_t next_seq)
+{
+    if (!s_is_connected || s_gatts_if == ESP_GATT_IF_NONE || s_status_handle == 0) {
+        return;
+    }
+
+    ota_status_resp_t resp;
+    resp.status = status;
+    resp.received_bytes = bytes;
+    resp.next_expected_seq = next_seq;
+
+    esp_ble_gatts_send_indicate(
+        s_gatts_if,
+        s_conn_id,
+        s_status_handle,
+        sizeof(resp),
+        (uint8_t *)&resp,
+        false
+    );
+}
+
+static void reboot_task(void *pvParameters)
+{
+    ESP_LOGW(TAG, "Reboot task scheduled. Restarting in 2 seconds...");
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    esp_restart();
+    vTaskDelete(NULL);
+}
+
+static void ota_worker_task(void *pvParameters)
+{
+    ota_queue_evt_t evt;
+
+    for (;;) {
+        if (xQueueReceive(s_ota_queue, &evt, portMAX_DELAY) != pdPASS) {
+            continue;
+        }
+
+        switch (evt.type) {
+        case OTA_EVT_START: {
+            ESP_LOGI(TAG, "Worker: Processing OTA_START request...");
+            esp_err_t sec_err = ota_security_validate_start(&s_security_ctx, &evt.body.start_cmd);
+            if (sec_err != ESP_OK) {
+                uint8_t code = OTA_STATUS_ERR_GENERIC;
+                if (sec_err == ESP_ERR_INVALID_VERSION) code = OTA_STATUS_ERR_ROLLBACK;
+                else if (sec_err == ESP_ERR_NOT_SUPPORTED) code = OTA_STATUS_ERR_AUTH_FAIL;
+                else if (sec_err == ESP_ERR_INVALID_SIZE) code = OTA_STATUS_ERR_INVALID_SIZE;
+                
+                send_status_notify(code, 0, 0);
+                break;
+            }
+
+            esp_err_t store_err = ota_storage_start(&s_storage_ctx, evt.body.start_cmd.image_size);
+            if (store_err != ESP_OK) {
+                send_status_notify(OTA_STATUS_ERR_WRITE_FAIL, 0, 0);
+                break;
+            }
+
+            send_status_notify(OTA_STATUS_OK, 0, 0);
+            break;
+        }
+
+        case OTA_EVT_DATA: {
+            if (!s_storage_ctx.in_progress) {
+                ESP_LOGW(TAG, "Ignoring chunk: No active OTA session");
+                send_status_notify(OTA_STATUS_ERR_GENERIC, 0, 0);
+                break;
+            }
+
+            uint32_t seq = evt.body.data_chunk.seq_num;
+            uint16_t len = evt.body.data_chunk.data_len;
+
+            esp_err_t err = ota_storage_write_chunk(&s_storage_ctx, seq, evt.body.data_chunk.payload, len);
+            if (err != ESP_OK) {
+                uint8_t code = (err == ESP_ERR_INVALID_SEQ) ? OTA_STATUS_ERR_SEQUENCE : OTA_STATUS_ERR_WRITE_FAIL;
+                send_status_notify(code, s_storage_ctx.written_size, s_storage_ctx.next_expected_seq);
+                ota_storage_abort(&s_storage_ctx);
+                break;
+            }
+
+            ota_security_update_hash(&s_security_ctx, evt.body.data_chunk.payload, len);
+
+            /* Send progress ACK every 16 chunks or on completion */
+            if ((s_storage_ctx.next_expected_seq % 16 == 0) || 
+                (s_storage_ctx.written_size == s_storage_ctx.image_size)) {
+                send_status_notify(OTA_STATUS_OK, s_storage_ctx.written_size, s_storage_ctx.next_expected_seq);
+            }
+            break;
+        }
+
+        case OTA_EVT_FINISH: {
+            ESP_LOGI(TAG, "Worker: Processing OTA_FINISH request...");
+            if (!s_storage_ctx.in_progress) {
+                send_status_notify(OTA_STATUS_ERR_GENERIC, 0, 0);
+                break;
+            }
+
+            esp_err_t sec_err = ota_security_verify_final(&s_security_ctx, evt.body.finish_cmd.sha256);
+            if (sec_err != ESP_OK) {
+                ESP_LOGE(TAG, "SHA-256 verification failed on OTA finish!");
+                send_status_notify(OTA_STATUS_ERR_HASH_MISMATCH, s_storage_ctx.written_size, 0);
+                ota_storage_abort(&s_storage_ctx);
+                break;
+            }
+
+            esp_err_t store_err = ota_storage_finish(&s_storage_ctx);
+            if (store_err != ESP_OK) {
+                ESP_LOGE(TAG, "OTA finish storage activation failed!");
+                send_status_notify(OTA_STATUS_ERR_WRITE_FAIL, s_storage_ctx.written_size, 0);
+                break;
+            }
+
+            /* Update minimum allowed version in NVS to prevent rollback */
+            ota_security_set_min_version(s_security_ctx.target_version);
+
+            send_status_notify(OTA_STATUS_OK, s_storage_ctx.written_size, s_storage_ctx.next_expected_seq);
+            ESP_LOGI(TAG, "OTA Update Completed Successfully! Device rebooting...");
+
+            xTaskCreate(reboot_task, "reboot_task", 2048, NULL, 5, NULL);
+            break;
+        }
+
+        case OTA_EVT_ABORT:
+            ESP_LOGW(TAG, "Worker: Aborting OTA session");
+            ota_storage_abort(&s_storage_ctx);
+            send_status_notify(OTA_STATUS_OK, 0, 0);
+            break;
+        }
+    }
+}
+
+static void start_advertising_if_ready(void)
+{
+    ESP_LOGI(TAG, "[DIAG] start_advertising_if_ready called. s_adv_config_flags=0x%02x", s_adv_config_flags);
+    if (s_adv_config_flags == 0) {
+        esp_err_t err = esp_ble_gap_start_advertising(&s_adv_params);
+        ESP_LOGI(TAG, "[DIAG] esp_ble_gap_start_advertising returned: %s (0x%x)", esp_err_to_name(err), err);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ble_gap_start_advertising failed: %s", esp_err_to_name(err));
+        }
+    } else {
+        ESP_LOGW(TAG, "[DIAG] Not ready to advertise: s_adv_config_flags=0x%02x", s_adv_config_flags);
+    }
+}
+
+static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+        ESP_LOGI(TAG, "[DIAG] ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT received, status=%d, flags before: 0x%02x",
+                 param->adv_data_cmpl.status, s_adv_config_flags);
+        s_adv_config_flags &= ~ADV_CONFIG_FLAG;
+        ESP_LOGI(TAG, "[DIAG] Flags after clearing ADV_CONFIG_FLAG: 0x%02x", s_adv_config_flags);
+        start_advertising_if_ready();
+        break;
+
+    case ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT:
+        ESP_LOGI(TAG, "[DIAG] ESP_GAP_BLE_SCAN_RSP_DATA_SET_COMPLETE_EVT received, status=%d, flags before: 0x%02x",
+                 param->scan_rsp_data_cmpl.status, s_adv_config_flags);
+        s_adv_config_flags &= ~SCAN_CONFIG_FLAG;
+        ESP_LOGI(TAG, "[DIAG] Flags after clearing SCAN_CONFIG_FLAG: 0x%02x", s_adv_config_flags);
+        start_advertising_if_ready();
+        break;
+
+    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+        ESP_LOGI(TAG, "[DIAG] ESP_GAP_BLE_ADV_START_COMPLETE_EVT received, status=%d", param->adv_start_cmpl.status);
+        if (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+            ESP_LOGI(TAG, "BLE Advertising started successfully");
+        } else {
+            ESP_LOGE(TAG, "BLE Advertising start failed: status %d", param->adv_start_cmpl.status);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_GATTS_REG_EVT:
+        if (param->reg.status != ESP_GATT_OK) {
+            ESP_LOGE(TAG, "GATT Register failed, status %d", param->reg.status);
+            return;
+        }
+
+        s_gatts_if = gatts_if;
+        esp_ble_gap_set_device_name(DEVICE_NAME);
+
+        esp_ble_adv_data_t adv_data = {
+            .set_scan_rsp = false,
+            .include_name = true,
+            .include_txpower = false,
+            .min_interval = 0x20,
+            .max_interval = 0x40,
+            .appearance = 0,
+            .manufacturer_len = 0,
+            .p_manufacturer_data = NULL,
+            .service_data_len = 0,
+            .p_service_data = NULL,
+            .service_uuid_len = sizeof(s_service_uuid.uuid.uuid16),
+            .p_service_uuid = (uint8_t *)&s_service_uuid.uuid.uuid16,
+            .flag = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT
+        };
+
+        esp_err_t cfg_err = esp_ble_gap_config_adv_data(&adv_data);
+        ESP_LOGI(TAG, "[DIAG] esp_ble_gap_config_adv_data returned: %s (0x%x)", esp_err_to_name(cfg_err), cfg_err);
+        if (cfg_err == ESP_OK) {
+            ESP_LOGI(TAG, "[DIAG] Setting ADV_CONFIG_FLAG. Flags before: 0x%02x", s_adv_config_flags);
+            s_adv_config_flags |= ADV_CONFIG_FLAG;
+            ESP_LOGI(TAG, "[DIAG] Flags after: 0x%02x", s_adv_config_flags);
+        } else {
+            ESP_LOGW(TAG, "[DIAG] ADV_CONFIG_FLAG NOT set because config_adv_data failed!");
+        }
+
+        esp_ble_gatts_create_service(gatts_if, (esp_gatt_srvc_id_t *)&s_service_uuid, OTA_SERVICE_HANDLES);
+        break;
+
+    case ESP_GATTS_CREATE_EVT:
+        if (param->create.status != ESP_GATT_OK) {
+            ESP_LOGE(TAG, "Service creation failed, status %d", param->create.status);
+            return;
+        }
+
+        s_service_handle = param->create.service_handle;
+        esp_ble_gatts_start_service(s_service_handle);
+
+        /* Add Control Characteristic */
+        esp_ble_gatts_add_char(
+            s_service_handle,
+            &s_control_uuid,
+            ESP_GATT_PERM_WRITE | ESP_GATT_PERM_READ,
+            ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR,
+            NULL, NULL
+        );
+        break;
+
+    case ESP_GATTS_ADD_CHAR_EVT:
+        if (param->add_char.status != ESP_GATT_OK) {
+            ESP_LOGE(TAG, "Add Char failed: status %d", param->add_char.status);
+            return;
+        }
+
+        if (param->add_char.char_uuid.uuid.uuid16 == OTA_CONTROL_UUID_16) {
+            s_control_handle = param->add_char.attr_handle;
+
+            /* Add Data Characteristic */
+            esp_ble_gatts_add_char(
+                s_service_handle,
+                &s_data_uuid,
+                ESP_GATT_PERM_WRITE,
+                ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR,
+                NULL, NULL
+            );
+        } else if (param->add_char.char_uuid.uuid.uuid16 == OTA_DATA_UUID_16) {
+            s_data_handle = param->add_char.attr_handle;
+
+            /* Add Status Characteristic */
+            esp_ble_gatts_add_char(
+                s_service_handle,
+                &s_status_uuid,
+                ESP_GATT_PERM_READ,
+                ESP_GATT_CHAR_PROP_BIT_NOTIFY | ESP_GATT_CHAR_PROP_BIT_READ,
+                NULL, NULL
+            );
+        } else if (param->add_char.char_uuid.uuid.uuid16 == OTA_STATUS_UUID_16) {
+            s_status_handle = param->add_char.attr_handle;
+            s_service_started = true;
+            ESP_LOGI(TAG, "GATT OTA Service setup complete. Service Handle=0x%04x", s_service_handle);
+        }
+        break;
+
+    case ESP_GATTS_CONNECT_EVT:
+        s_is_connected = true;
+        s_conn_id = param->connect.conn_id;
+        ESP_LOGI(TAG, "BLE Central connected! conn_id=%u", s_conn_id);
+        esp_ble_gap_stop_advertising();
+        break;
+
+    case ESP_GATTS_DISCONNECT_EVT:
+        s_is_connected = false;
+        ESP_LOGW(TAG, "BLE Central disconnected");
+
+        ota_queue_evt_t abort_evt = { .type = OTA_EVT_ABORT };
+        xQueueSend(s_ota_queue, &abort_evt, 0);
+
+        if (s_service_started) {
+            esp_ble_gap_start_advertising(&s_adv_params);
+        }
+        break;
+
+    case ESP_GATTS_WRITE_EVT: {
+        esp_gatt_status_t status = ESP_GATT_OK;
+        uint16_t handle = param->write.handle;
+        const uint8_t *val = param->write.value;
+        uint16_t len = param->write.len;
+
+        if (param->write.is_prep || param->write.offset != 0) {
+            status = ESP_GATT_REQ_NOT_SUPPORTED;
+        } else if (handle == s_control_handle) {
+            if (len >= 1) {
+                uint8_t cmd = val[0];
+                if (cmd == OTA_CMD_START_SESSION && len >= sizeof(ota_cmd_start_t)) {
+                    ota_queue_evt_t evt = { .type = OTA_EVT_START };
+                    memcpy(&evt.body.start_cmd, val, sizeof(ota_cmd_start_t));
+                    xQueueSend(s_ota_queue, &evt, 0);
+                } else if (cmd == OTA_CMD_FINISH_SESSION && len >= sizeof(ota_cmd_finish_t)) {
+                    ota_queue_evt_t evt = { .type = OTA_EVT_FINISH };
+                    memcpy(&evt.body.finish_cmd, val, sizeof(ota_cmd_finish_t));
+                    xQueueSend(s_ota_queue, &evt, 0);
+                } else if (cmd == OTA_CMD_ABORT_SESSION) {
+                    ota_queue_evt_t evt = { .type = OTA_EVT_ABORT };
+                    xQueueSend(s_ota_queue, &evt, 0);
+                } else {
+                    status = ESP_GATT_INVALID_ATTR_LEN;
+                }
+            }
+        } else if (handle == s_data_handle) {
+            if (len >= 6 && len <= sizeof(ota_data_chunk_t)) {
+                ota_queue_evt_t evt = { .type = OTA_EVT_DATA };
+                uint32_t seq = (uint32_t)val[0] | ((uint32_t)val[1] << 8) |
+                               ((uint32_t)val[2] << 16) | ((uint32_t)val[3] << 24);
+                uint16_t data_len = (uint16_t)val[4] | ((uint16_t)val[5] << 8);
+
+                if (data_len <= (len - 6) && data_len <= OTA_CHUNK_MAX_PAYLOAD) {
+                    evt.body.data_chunk.seq_num = seq;
+                    evt.body.data_chunk.data_len = data_len;
+                    memcpy(evt.body.data_chunk.payload, &val[6], data_len);
+                    xQueueSend(s_ota_queue, &evt, 0);
+                } else {
+                    status = ESP_GATT_INVALID_ATTR_LEN;
+                }
+            } else {
+                status = ESP_GATT_INVALID_ATTR_LEN;
+            }
+        }
+
+        if (param->write.need_rsp) {
+            esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id, status, NULL);
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+esp_err_t ota_service_init(void)
+{
+    ESP_LOGI(TAG, "Initializing BLE OTA Service...");
+
+    ota_security_init();
+
+    s_ota_queue = xQueueCreate(32, sizeof(ota_queue_evt_t));
+    if (!s_ota_queue) {
+        ESP_LOGE(TAG, "Failed to create OTA event queue!");
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (xTaskCreate(ota_worker_task, "ota_worker", 6144, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create OTA worker task!");
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
+
+    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
+    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
+
+    ESP_ERROR_CHECK(esp_bluedroid_init());
+    ESP_ERROR_CHECK(esp_bluedroid_enable());
+
+    ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_event_handler));
+    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(gatts_event_handler));
+    ESP_ERROR_CHECK(esp_ble_gatts_app_register(OTA_APP_ID));
+    ESP_ERROR_CHECK(esp_ble_gatt_set_local_mtu(247));
+
+    const uint8_t *bd_addr = esp_bt_dev_get_address();
+    if (bd_addr) {
+        ESP_LOGI(TAG, "[DIAG] Controller BD_ADDR: %02X:%02X:%02X:%02X:%02X:%02X",
+                 bd_addr[0], bd_addr[1], bd_addr[2], bd_addr[3], bd_addr[4], bd_addr[5]);
+    } else {
+        ESP_LOGW(TAG, "[DIAG] esp_bt_dev_get_address() returned NULL");
+    }
+
+    ESP_LOGI(TAG, "BLE OTA Service initialized successfully.");
+    return ESP_OK;
+}

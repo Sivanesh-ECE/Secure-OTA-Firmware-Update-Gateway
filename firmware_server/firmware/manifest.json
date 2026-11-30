@@ -1,0 +1,15 @@
+{
+    "schema_version": "2.0",
+    "target_id": "ESP32_DEVKIT_V1",
+    "app_version": 2,
+    "app_version_str": "2.0.0",
+    "security_version": 2,
+    "image_size": 595424,
+    "image_sha256": "c415bb4f6d63c7b6ea67cfda9ae04902915d4bdc8400fffc4844a88702bafe1a",
+    "key_id": "REL-SEC256R1-2026-V2",
+    "download_url": "/firmware/esp32_app.bin",
+    "canonical_str": "OTA_V2:ESP32_DEVKIT_V1:2:2:595424:c415bb4f6d63c7b6ea67cfda9ae04902915d4bdc8400fffc4844a88702bafe1a:REL-SEC256R1-2026-V2",
+    "signature_der_hex": "30450220268ab6ca09e2dd71c583be431ebfbe499b919485bb1ead3e68d4aae0403feb7802210083cddaebbe61e6a5b6ca03953956e7a1473fae1b59ba24e7aa6df85580790c29",
+    "signature_raw_hex": "268ab6ca09e2dd71c583be431ebfbe499b919485bb1ead3e68d4aae0403feb7883cddaebbe61e6a5b6ca03953956e7a1473fae1b59ba24e7aa6df85580790c29",
+    "release_notes": "Release v2.0 production candidate"
+}
